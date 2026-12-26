@@ -142,6 +142,81 @@ func TestValueSourceFileEmpty(t *testing.T) {
 	assert.EqualError(t, err, `Required flag "port" not set`)
 }
 
+// A file that holds only a newline is skipped like an empty one for a number, a
+// number slice or a map. A string slice keeps it.
+func TestValueSourceFileBlank(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "value")
+	require.NoError(t, os.WriteFile(path, []byte("\n"), 0o600))
+	src := Files(path)
+
+	tests := []struct {
+		name string
+		flag Flag
+		want any
+	}{
+		{"int", &IntFlag{Name: "f", Value: 1, Sources: src}, 1},
+		{"int slice", &IntSliceFlag{Name: "f", Value: []int{1}, Sources: src}, []int{1}},
+		{"uint slice", &UintSliceFlag{Name: "f", Value: []uint{1}, Sources: src}, []uint{1}},
+		{"float slice", &FloatSliceFlag{Name: "f", Value: []float64{1}, Sources: src}, []float64{1}},
+		{"string map", &StringMapFlag{Name: "f", Value: map[string]string{"a": "b"}, Sources: src}, map[string]string{"a": "b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := &Command{Flags: []Flag{tt.flag}}
+			mustRun(t, cmd)
+			assert.Equal(t, tt.want, cmd.Value("f"))
+			assert.False(t, cmd.IsSet("f"))
+		})
+	}
+
+	t.Run("does not hide a later source", func(t *testing.T) {
+		t.Setenv("APP_FLAG", "8080")
+		later := NewValueSourceChain(File(path), EnvVar("APP_FLAG"))
+		cmd := &Command{Flags: []Flag{&IntSliceFlag{Name: "f", Value: []int{80}, Sources: later}}}
+		mustRun(t, cmd)
+		assert.Equal(t, []int{8080}, cmd.IntSlice("f"))
+	})
+
+	t.Run("string slice", func(t *testing.T) {
+		cmd := &Command{Flags: []Flag{&StringSliceFlag{Name: "f", Value: []string{"a"}, Sources: src}}}
+		mustRun(t, cmd)
+		assert.Equal(t, []string{"\n"}, cmd.StringSlice("f"))
+	})
+
+	t.Run("custom parsers", func(t *testing.T) {
+		cmd := &Command{Flags: []Flag{
+			&FlagBase[[]byte, NoConfig, anyTextValue[[]byte]]{Name: "slice", Sources: src},
+			&FlagBase[map[string]int, NoConfig, anyTextValue[map[string]int]]{Name: "map", Sources: src},
+		}}
+		mustRun(t, cmd)
+		assert.True(t, cmd.IsSet("slice"))
+		assert.True(t, cmd.IsSet("map"))
+	})
+}
+
+// anyTextValue is a custom value that accepts any text, even only whitespace.
+type anyTextValue[T any] struct{ dest *T }
+
+func (anyTextValue[T]) Create(_ T, p *T, _ NoConfig) Value { return anyTextValue[T]{p} }
+func (anyTextValue[T]) ToString(T) string                  { return "" }
+func (anyTextValue[T]) String() string                     { return "" }
+func (anyTextValue[T]) Set(string) error                   { return nil }
+func (v anyTextValue[T]) Get() any                         { return *v.dest }
+
+// The newline at the end of a file with one number per line does not add an
+// empty number.
+func TestValueSourceFileNumberPerLine(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ports")
+	require.NoError(t, os.WriteFile(path, []byte("80\n443\n"), 0o600))
+
+	cmd := &Command{
+		SliceFlagSeparator: "\n",
+		Flags:              []Flag{&IntSliceFlag{Name: "ports", Sources: Files(path)}},
+	}
+	mustRun(t, cmd)
+	assert.Equal(t, []int{80, 443}, cmd.IntSlice("ports"))
+}
+
 func TestValueSourceMapLookup(t *testing.T) {
 	type name string
 	config := map[any]any{
